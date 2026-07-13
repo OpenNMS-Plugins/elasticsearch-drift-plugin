@@ -1,9 +1,17 @@
 version: 2.1
 
 executors:
+  # JDK 17 builder: used for all Elasticsearch modules < 9.x
   build-executor:
     docker:
       - image: cimg/openjdk:17.0.14
+        environment:
+          MAVEN_OPTS: -Xmx2g
+  # JDK 21 builder: required for Elasticsearch 9.x modules (ES 9 artifacts are
+  # Java 21 bytecode). Pin this to any currently-available cimg/openjdk 21.x tag.
+  build-executor-jdk21:
+    docker:
+      - image: cimg/openjdk:21.0
         environment:
           MAVEN_OPTS: -Xmx2g
   package-cloud-cli-executor:
@@ -18,7 +26,14 @@ executors:
 
 jobs:
   build:
-    executor: build-executor
+    parameters:
+      builder:
+        type: executor
+      # "legacy" (ES < 9) or "v9" (ES >= 9). Doubles as the Maven profile name
+      # that selects this era's modules (see the parent pom).
+      era:
+        type: string
+    executor: << parameters.builder >>
     steps:
       - checkout
 
@@ -31,13 +46,13 @@ jobs:
       # Download and cache dependencies
       - restore_cache:
           keys:
-          - v2-dependencies-{{ checksum "pom.xml" }}
+          - v2-dependencies-<< parameters.era >>-{{ checksum "pom.xml" }}
           # fallback to using the latest cache if no exact match is found
-          - v2-dependencies-
+          - v2-dependencies-<< parameters.era >>-
 
       - run:
           name: Download Maven plugins and dependencies
-          command: mvn dependency:resolve-plugins dependency:go-offline
+          command: mvn -P << parameters.era >> dependency:resolve-plugins dependency:go-offline
 
       - run:
           name: Install packaging dependencies
@@ -48,12 +63,31 @@ jobs:
       - run:
           name: Build and run the tests
           command: |
-            U=${CIRCLE_TAG#v*}; V=${U%%_*}; mvn clean test integration-test ${V:+-Drevision=$V -DpackageRevision=1 --projects ${CIRCLE_TAG#*_}}
+            if [ -n "${CIRCLE_TAG}" ]; then
+              # Release build: the modules come from the tag. Only run in the
+              # lane whose JDK matches the era of the tagged modules; the other
+              # lane halts so we never build ES 9 on JDK 17 (or vice versa).
+              MODS=${CIRCLE_TAG#*_}
+              case "${MODS}" in
+                *es-9*) TAG_ERA=v9 ;;
+                *)      TAG_ERA=legacy ;;
+              esac
+              if [ "${TAG_ERA}" != "<< parameters.era >>" ]; then
+                echo "Tag ${CIRCLE_TAG} targets '${TAG_ERA}' modules; skipping '<< parameters.era >>' builder."
+                circleci-agent step halt
+                exit 0
+              fi
+              U=${CIRCLE_TAG#v*}; V=${U%%_*}
+              mvn -P << parameters.era >> clean test integration-test -Drevision=$V -DpackageRevision=1 --projects "${MODS}"
+            else
+              # Branch/PR build: validate this era's modules.
+              mvn -P << parameters.era >> clean test integration-test
+            fi
 
       - save_cache:
           paths:
             - ~/.m2
-          key: v2-dependencies-{{ checksum "pom.xml" }}
+          key: v2-dependencies-<< parameters.era >>-{{ checksum "pom.xml" }}
 
       - run:
           name: Gather test results
@@ -80,7 +114,13 @@ jobs:
             - project
 
   deploy-maven:
-    executor: build-executor
+    parameters:
+      builder:
+        type: executor
+      # "legacy" (ES < 9) or "v9" (ES >= 9)
+      era:
+        type: string
+    executor: << parameters.builder >>
     working_directory: ~/project
     steps:
       - attach_workspace:
@@ -95,18 +135,28 @@ jobs:
       # Download cached dependencies
       - restore_cache:
           keys:
-          - v2-dependencies-{{ checksum "pom.xml" }}
+          - v2-dependencies-<< parameters.era >>-{{ checksum "pom.xml" }}
           # fallback to using the latest cache if no exact match is found
-          - v2-dependencies-
+          - v2-dependencies-<< parameters.era >>-
 
       - run:
           name: Deploy the artifacts
           # deploy-maven is called only if CIRCLE_TAG is set
           command: |
+            MODS=${CIRCLE_TAG#*_}
+            case "${MODS}" in
+              *es-9*) TAG_ERA=v9 ;;
+              *)      TAG_ERA=legacy ;;
+            esac
+            if [ "${TAG_ERA}" != "<< parameters.era >>" ]; then
+              echo "Tag ${CIRCLE_TAG} targets '${TAG_ERA}' modules; skipping '<< parameters.era >>' deploy."
+              circleci-agent step halt
+              exit 0
+            fi
             mkdir -p ~/.m2
             echo "${GPG_SECRET_KEY}" | base64 -d > ~/.m2/sign-key.asc
             export SIGN_KEY_PASS="$(echo "${GPG_PASSPHRASE}" | base64 -d)"
-            V=${CIRCLE_TAG%%_*}; mvn -s .circleci.settings.xml -Pgpg -DskipTests -Drevision=${V:1} package deploy --projects ${CIRCLE_TAG#*_}
+            V=${CIRCLE_TAG%%_*}; mvn -s .circleci.settings.xml -P gpg,<< parameters.era >> -DskipTests -Drevision=${V:1} package deploy --projects "${MODS}"
 
   deploy-packages:
     executor: cloudsmith/default
@@ -131,9 +181,9 @@ jobs:
       - run:
           name: Install GitHub CLI and Publish release on GitHub
           command: |
-            if [ -z "${CIRCLE_TAG}" ]; then 
+            if [ -z "${CIRCLE_TAG}" ]; then
               echo "Skipping step as we don't have a tag!"
-            else 
+            else
               tag=${CIRCLE_TAG}
 
               # Install GitHub CLI
@@ -143,7 +193,7 @@ jobs:
               && echo "deb [arch=$(dpkg --print-architecture) signed-by=/usr/share/keyrings/githubcli-archive-keyring.gpg] https://cli.github.com/packages stable main" | sudo tee /etc/apt/sources.list.d/github-cli.list > /dev/null \
               && sudo apt update \
               && sudo apt install gh -y
-              
+
               gh release create "$tag" \
                 --repo "${CIRCLE_PROJECT_REPONAME}" \
                 --title "$tag" \
@@ -159,8 +209,26 @@ workflows:
   version: 2
   build-deploy:
     jobs:
-      # Run build jobs for all branches and any tag
+      # Run build jobs for all branches and any tag.
+      # legacy lane (JDK 17) builds every module except ES 9.x.
       - build:
+          name: build-legacy
+          builder: build-executor
+          era: legacy
+          context:
+            - "CircleCI"
+            - "github-api"
+            - "gpg-signing"
+          filters:
+            tags:
+              only: /.*/
+            branches:
+              only: /.*/
+      # v9 lane (JDK 21) builds the ES 9.x modules.
+      - build:
+          name: build-v9
+          builder: build-executor-jdk21
+          era: v9
           context:
             - "CircleCI"
             - "github-api"
@@ -175,28 +243,47 @@ workflows:
           context:
             - "cloudsmith-publish-account"
           requires:
-            - build
+            - build-legacy
+            - build-v9
           filters:
             tags:
               ignore: /.*/
             branches:
               only: master
       - deploy-maven:
-          context: 
+          name: deploy-maven-legacy
+          builder: build-executor
+          era: legacy
+          context:
             - "OSSRH Principal"
             - "gpg-signing"
           requires:
-            - build
+            - build-legacy
+          filters:
+            tags:
+              only: /^v[\d\.]+_.*/
+            branches:
+              ignore: /.*/
+      - deploy-maven:
+          name: deploy-maven-v9
+          builder: build-executor-jdk21
+          era: v9
+          context:
+            - "OSSRH Principal"
+            - "gpg-signing"
+          requires:
+            - build-v9
           filters:
             tags:
               only: /^v[\d\.]+_.*/
             branches:
               ignore: /.*/
       - publish-github-release:
-          context: 
+          context:
             - "github-releases"
           requires:
-            - build
+            - build-legacy
+            - build-v9
           filters:
             tags:
               only: /^v[\d\.]+_.*/
