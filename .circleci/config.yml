@@ -11,7 +11,7 @@ executors:
   # Java 21 bytecode). Pin this to any currently-available cimg/openjdk 21.x tag.
   build-executor-jdk21:
     docker:
-      - image: cimg/openjdk:21.0.7
+      - image: cimg/openjdk:21.0
         environment:
           MAVEN_OPTS: -Xmx2g
   package-cloud-cli-executor:
