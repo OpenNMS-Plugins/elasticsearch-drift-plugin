@@ -19,17 +19,14 @@
     <description>Aggregate function plugin for Elasticsearch</description>
     <url>https://github.com/OpenNMS/elasticsearch-drift-plugin</url>
 
-    <modules>
-        <module>es-7.6.2</module>
-        <module>es-7.10.2</module>
-        <module>es-7.16.2</module>
-        <module>es-7.16.3</module>
-        <module>es-7.17.5</module>
-        <module>es-7.17.6</module>
-        <module>es-7.17.9</module>
-        <module>es-7.17.13</module>
-        <module>es-8.18.2</module>
-    </modules>
+    <!--
+        Modules are grouped into "era" profiles so that CI can build each era
+        with the JDK it requires (ES < 9 -> JDK 17, ES >= 9 -> JDK 21) without
+        having to be updated for every new module. Both profiles are active by
+        default, so a plain `mvn` build (no -P) still builds every module.
+        When adding a new Elasticsearch version, add its module to the matching
+        profile below - the CI configuration does not need to change.
+    -->
 
     <properties>
         <!-- in CI the revision is extracted from tags -->
@@ -378,6 +375,42 @@
     </build>
 
     <profiles>
+        <!--
+            "legacy" era: every Elasticsearch module older than 9.x. Built with
+            JDK 17 in CI. Active by default (alongside "v9") so a plain build
+            still builds everything.
+        -->
+        <profile>
+            <id>legacy</id>
+            <activation>
+                <activeByDefault>true</activeByDefault>
+            </activation>
+            <modules>
+                <module>es-7.6.2</module>
+                <module>es-7.10.2</module>
+                <module>es-7.16.2</module>
+                <module>es-7.16.3</module>
+                <module>es-7.17.5</module>
+                <module>es-7.17.6</module>
+                <module>es-7.17.9</module>
+                <module>es-7.17.13</module>
+                <module>es-8.18.2</module>
+                <module>es-8.19.18</module>
+            </modules>
+        </profile>
+        <!--
+            "v9" era: Elasticsearch 9.x modules. Built with JDK 21 in CI
+            (ES 9 artifacts are Java 21 bytecode). Active by default.
+        -->
+        <profile>
+            <id>v9</id>
+            <activation>
+                <activeByDefault>true</activeByDefault>
+            </activation>
+            <modules>
+                <module>es-9.4.3</module>
+            </modules>
+        </profile>
         <profile>
             <id>gpg</id>
             <build>
