@@ -188,7 +188,8 @@ public class ProportionalSumAggregator extends BucketsAggregator {
                 // add to all the buckets between first and last
                 long bucketStart = startRounded;
                 while (bucketStart <= lastRounded) {
-                    long nextBucketStart = rounding.nextRoundingValue(bucketStart);
+                    // stay on the offset-shifted grid; nextRoundingValue alone snaps back to the epoch grid
+                    long nextBucketStart = rounding.nextRoundingValue(bucketStart - offset) + offset;
 
                     // calculate the ratio of time spent in this bucket
                     double bucketRatio;
